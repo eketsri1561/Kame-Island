@@ -1222,7 +1222,191 @@ function updateTail() {
   tailGeo.computeVertexNormals();
 }
 updateTail(); // the streak is visible even while parked
-tail.visible = false;
+tail.visible = false; 
+
+
+// Dragon Balls (Jeremy's additional decorative objects)
+const dragonBalls = [];
+const dragonBallRadius = 0.48;
+
+const dragonBallGeometry = new THREE.SphereGeometry(
+  dragonBallRadius, 40, 28
+);
+
+// Create the red star patterns
+function dragonBallTexture(count) {
+  const canvas = document.createElement("canvas");
+  canvas.width = 1024;
+  canvas.height = 512;
+
+  const ctx = canvas.getContext("2d");
+
+  ctx.fillStyle = "#ffad28";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  const layouts = [
+    [[0, 0]],
+    [[-1, 0], [1, 0]],
+    [[0, -1], [-1, 0.75], [1, 0.75]],
+    [[-1, -1], [1, -1], [-1, 1], [1, 1]],
+    [[-1, -1], [1, -1], [0, 0], [-1, 1], [1, 1]],
+    [[-1, -1], [1, -1], [-1, 0], [1, 0], [-1, 1], [1, 1]],
+    [
+      [0, 0],
+      ...Array.from({ length: 6 }, (_, i) => [
+        1.35 * Math.cos(i * Math.PI / 3),
+        1.35 * Math.sin(i * Math.PI / 3)
+      ])
+    ]
+  ];
+
+  // Draw stars on both sides of each Dragon Ball
+  for (const center of [256, 768]) {
+    for (const [x, y] of layouts[count - 1]) {
+      const cx = center + x * 85;
+      const cy = 256 + y * 85;
+
+      ctx.beginPath();
+
+      for (let i = 0; i < 10; i++) {
+        const a = -Math.PI / 2 + i * Math.PI / 5;
+        const r = i % 2 === 0 ? 38 : 17;
+
+        const px = cx + Math.cos(a) * r;
+        const py = cy + Math.sin(a) * r;
+
+        if (i === 0) {
+          ctx.moveTo(px, py);
+        } else {
+          ctx.lineTo(px, py);
+        }
+      }
+
+      ctx.closePath();
+      ctx.fillStyle = "#e00000";
+      ctx.fill();
+
+      ctx.strokeStyle = "#650000";
+      ctx.lineWidth = 4;
+      ctx.stroke();
+    }
+  }
+
+  const texture = new THREE.CanvasTexture(canvas);
+
+  texture.colorSpace = THREE.SRGBColorSpace;
+
+  texture.anisotropy = Math.min(
+    8, renderer.capabilities.getMaxAnisotropy()
+  );
+
+  return texture;
+}
+
+// Seven locations outside the Kame House
+const dragonBallLocations = [
+  [2.0, 5.8],    // 1-star: in front of the house
+  [-9.0, 5.4],   // 2-star: near the beach chair
+  [0, -7.5],     // 3-star: behind the house
+  [8.0, -1.0],   // 4-star: near a palm tree
+  [1.0, 9.0],    // 5-star: near the shoreline
+  [-8.0, -6.0],  // 6-star: near the bushes
+  [13.0, 3.0]    // 7-star: outer island
+];
+
+// Build all seven Dragon Balls
+for (let i = 0; i < dragonBallLocations.length; i++) {
+  const [x, z] = dragonBallLocations[i];
+
+  const ball = new THREE.Mesh(
+    dragonBallGeometry,
+    new THREE.MeshPhysicalMaterial({
+      map: dragonBallTexture(i + 1),
+      roughness: 0.19,
+      metalness: 0.05,
+      clearcoat: 1,
+      clearcoatRoughness: 0.12,
+      transparent: true,
+      opacity: 0.95,
+      emissive: 0xff8500,
+      emissiveIntensity: 0.35 
+    })
+  );
+
+  ball.name = `Dragon Ball ${i + 1}`;
+
+  // Position slightly above the island surface
+  const baseY =
+    groundHeightAt(x, z) + dragonBallRadius + 0.42;
+
+  ball.position.set(x, baseY, z);
+  ball.rotation.y = i * 0.7;
+
+  scene.add(ball);
+ // Golden glowing aura
+const glowCanvas = document.createElement("canvas");
+glowCanvas.width = 128;
+glowCanvas.height = 128;
+
+const glowCtx = glowCanvas.getContext("2d");
+
+const gradient = glowCtx.createRadialGradient(
+  64, 64, 0,
+  64, 64, 64
+);
+
+gradient.addColorStop(0, "rgba(255,190,30,0.9)");
+gradient.addColorStop(0.3, "rgba(255,160,0,0.65)");
+gradient.addColorStop(0.6, "rgba(255,120,0,0.25)");
+gradient.addColorStop(1, "rgba(255,100,0,0)");
+
+glowCtx.fillStyle = gradient;
+glowCtx.fillRect(0, 0, 128, 128);
+
+const glowTexture = new THREE.CanvasTexture(glowCanvas);
+
+const glow = new THREE.Sprite(
+  new THREE.SpriteMaterial({
+    map: glowTexture,
+    color: 0xffffff,
+    transparent: true,
+    opacity: 0.75,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false
+  })
+);
+
+glow.scale.set(2.8, 2.8, 1);
+glow.material.opacity = 0.65;
+glow.renderOrder = -1;
+ball.renderOrder = 1;
+ball.material.transparent = false;
+ball.material.emissiveIntensity = 0.15;
+ball.add(glow);
+
+  dragonBalls.push({
+    ball,
+    baseY,
+    phase: i * 0.9
+  });
+}
+
+// Floating and rotating animation
+function updateDragonBalls(t) {
+  dragonBalls.forEach(({ ball, baseY, phase }, i) => {
+
+    // Gentle floating movement
+    ball.position.y =
+      baseY + 0.16 *
+      Math.sin(t * (1.1 + i * 0.07) + phase);
+
+    // Slow rotation
+    ball.rotation.y =
+      phase + t * (0.35 + i * 0.025);
+  });
+}
+
+
 
 // Shadows
 scene.traverse((obj) => {
@@ -1303,6 +1487,9 @@ renderer.setAnimationLoop(() => {
     updateTail();
   }
 
+    // Animate the seven decorative Dragon Balls
+  updateDragonBalls(t);
+  
   updateWater(t);
   controls.update();
   renderer.render(scene, camera);
