@@ -5,6 +5,8 @@ import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { FontLoader } from "three/addons/loaders/FontLoader.js";
 import { TextGeometry } from "three/addons/geometries/TextGeometry.js";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 
 // Scene, camera, renderer, and controls
 const scene = new THREE.Scene();
@@ -41,9 +43,11 @@ controls.maxPolarAngle = Math.PI / 2 - 0.05; // keep above water
 controls.minZoom = 0.6; // keep ocean edge out of view
 controls.maxZoom = 4;
 controls.update();
+controls.saveState(); // remembered so B can reset the view
 
 // Lighting
-scene.add(new THREE.HemisphereLight(0xcfe9ff, 0xe0cfa8, 0.9));
+const hemiLight = new THREE.HemisphereLight(0xcfe9ff, 0xe0cfa8, 0.9);
+scene.add(hemiLight);
 
 // Sun (main light, casts shadows)
 const sun = new THREE.DirectionalLight(0xfff0d9, 2.0);
@@ -1039,6 +1043,149 @@ beachChair.position.y = chairGround - chairBottom;
 
 scene.add(beachChair);
 
+// Master Roshi
+// Model: https://sketchfab.com/3d-models/maestro-roshi-4d77c491981f4733aa093902430ba00b
+//
+// The model is static (no fixed skeleton), so he reclines as one piece. The pose
+// numbers were measured against the chair's fabric so he rests on the chair
+//
+//   beachChair
+//     ├─ roshiPose (feet spot on the seat + recline angle)
+//     │    └─ model (scaled, pose manipulated)
+//     └─ staffHolder (his staff on the ground next to chair)
+const ROSHI_MODEL_URL = "models/roshi/scene.gltf";
+const ROSHI_SCALE = 0.915;                       // chair units
+const ROSHI_FEET = new THREE.Vector3(18.42, 0.017, -0.38); // model point (pose origin)
+const ROSHI_TILT = THREE.MathUtils.degToRad(25); // reclined 25 degrees above horiz
+const ROSHI_SEAT = new THREE.Vector3(0, 0.709, 1.1); // chair local spot for point
+const STAFF_BASE = new THREE.Vector3(20.07, 0.019, -0.34); // bottom of the staff in the model
+const STAFF_SPOT = new THREE.Vector3(-1.05, 0, -0.55);     // spot for staff base
+const STAFF_YAW = 0.15;     // small angle for lining
+const STAFF_RADIUS = 0.1;   // lift so it rests sand
+
+// Arms
+// Put at 75 degrees so they rest on the chair
+const ROSHI_ARM_DROP = THREE.MathUtils.degToRad(75);
+const ROSHI_CENTER_X = 18.42;  // middle of his body
+const SHOULDER_DX = 0.5;       // shoulder pivot, distance out from middle
+const SHOULDER_Y = 1.43;       // shoulder pivot height
+const ARM_BLEND = 0.25;        // how gradually the bend starts at the shoulder
+
+const ROSHI_SKIN = 0xe3b48c;   // skin tone
+
+function relaxArms(model) {
+  model.updateMatrixWorld(true);
+  const v = new THREE.Vector3();
+  const n = new THREE.Vector3();
+
+  model.traverse((o) => {
+    // Only clothing and skin bend, shell, pants, beard stay put
+    if (!o.isMesh || !["Material.002", "PIEL"].includes(o.material.name)) return;
+
+    const toModel = o.matrixWorld.clone();       // mesh space > model space
+    const toMesh = toModel.clone().invert();     // and back
+    const nToModel = new THREE.Matrix3().getNormalMatrix(toModel);
+    const nToMesh = new THREE.Matrix3().getNormalMatrix(toMesh);
+    const pos = o.geometry.attributes.position;
+    const nor = o.geometry.attributes.normal;
+
+    for (let i = 0; i < pos.count; i++) {
+      v.fromBufferAttribute(pos, i).applyMatrix4(toModel);
+      const dx = v.x - ROSHI_CENTER_X;
+      const side = Math.sign(dx);
+      // 0 at the body, 1 along the arm, only in arm's height band
+      const w = THREE.MathUtils.smoothstep(Math.abs(dx), SHOULDER_DX, SHOULDER_DX + ARM_BLEND) *
+                THREE.MathUtils.smoothstep(v.y, 1.18, 1.28);
+      if (w === 0) continue;
+
+      // Rotate around the shoulder
+      const ang = -ROSHI_ARM_DROP * w;
+      const c = Math.cos(ang);
+      const s = Math.sin(ang);
+      const rx = Math.abs(dx) - SHOULDER_DX;
+      const ry = v.y - SHOULDER_Y;
+      v.x = ROSHI_CENTER_X + side * (SHOULDER_DX + rx * c - ry * s);
+      v.y = SHOULDER_Y + rx * s + ry * c;
+      v.applyMatrix4(toMesh);
+      pos.setXYZ(i, v.x, v.y, v.z);
+
+      // Turn normal by same amount (for lighting)
+      if (nor) {
+        n.fromBufferAttribute(nor, i).applyMatrix3(nToModel).normalize();
+        const nx = side * n.x;
+        const ny = n.y;
+        n.x = side * (nx * c - ny * s);
+        n.y = nx * s + ny * c;
+        n.applyMatrix3(nToMesh).normalize();
+        nor.setXYZ(i, n.x, n.y, n.z);
+      }
+    }
+    pos.needsUpdate = true;
+    if (nor) nor.needsUpdate = true;
+    o.geometry.computeBoundingBox();
+    o.geometry.computeBoundingSphere();
+  });
+}
+
+new GLTFLoader().load(ROSHI_MODEL_URL, (gltf) => {
+  const model = gltf.scene;
+
+  model.traverse((o) => {
+    if (o.isMesh) {
+      o.castShadow = true;
+      o.receiveShadow = true;
+      if (o.material.name === "PIEL") {
+        o.material.color.set(ROSHI_SKIN); // lighter skin
+
+        // Skin mesh mirrored and wounded backwards in file
+        // Reversing the triangle order makes the front faces face out again
+        const index = o.geometry.index.array;
+        for (let i = 0; i < index.length; i += 3) {
+          const t = index[i + 1];
+          index[i + 1] = index[i + 2];
+          index[i + 2] = t;
+        }
+        o.geometry.index.needsUpdate = true;
+      }
+    }
+  });
+
+  // Take staff out of his hand, lay it next to chair
+  const staffMesh = model.getObjectByName("Object_18");
+  if (staffMesh) {
+    const staffNode = staffMesh.parent; // staffs placement
+    staffNode.removeFromParent();
+    const staffInner = new THREE.Group();
+    staffInner.add(staffNode);
+    staffInner.scale.setScalar(ROSHI_SCALE);
+    staffInner.position.copy(STAFF_BASE).multiplyScalar(-ROSHI_SCALE); // base at holder origin
+    // Find sand height beside chair
+    beachChair.updateMatrixWorld(true);
+    const mid = beachChair.localToWorld(new THREE.Vector3(STAFF_SPOT.x, 0, STAFF_SPOT.z + 0.9));
+    const sandY = (groundHeightAt(mid.x, mid.z) - beachChair.position.y) / beachChair.scale.y;
+
+    const staffHolder = new THREE.Group();
+    staffHolder.position.set(STAFF_SPOT.x, sandY + STAFF_RADIUS, STAFF_SPOT.z);
+    // Lay it flat, turn it a little
+    staffHolder.rotation.set(Math.PI / 2, STAFF_YAW, 0, "YXZ");
+    staffHolder.add(staffInner);
+    beachChair.add(staffHolder);
+  }
+
+  // Bring arms down to rest on armrests
+  relaxArms(model);
+
+  // Recline on chair, rotate model back so the head rests on
+  // backrest and feet point toward front of seat
+  model.scale.setScalar(ROSHI_SCALE);
+  model.position.copy(ROSHI_FEET).multiplyScalar(-ROSHI_SCALE);
+  const roshiPose = new THREE.Group();
+  roshiPose.position.copy(ROSHI_SEAT);
+  roshiPose.rotation.x = ROSHI_TILT - Math.PI / 2;
+  roshiPose.add(model);
+  beachChair.add(roshiPose);
+}, undefined, (err) => console.error("Could not load the Roshi model:", err));
+
 // Ocean (dense plane with vertices animated by layered sin waves)
 const WATER_SIZE = 160;
 const waterGeo = new THREE.PlaneGeometry(WATER_SIZE, WATER_SIZE, 200, 200);
@@ -1046,7 +1193,7 @@ const waterGeo = new THREE.PlaneGeometry(WATER_SIZE, WATER_SIZE, 200, 200);
 waterGeo.rotateX(-Math.PI / 2);
 const waterBase = waterGeo.attributes.position.array.slice();
 
-// Smooth, semi-transparent water (low roughness gives sun glints on the wave facets)
+// Smooth, semi-transparent water (low roughness gives sun glints on wave facets)
 const water = new THREE.Mesh(waterGeo, new THREE.MeshStandardMaterial({
     color: 0x2a90dc,
     flatShading: true,
@@ -1057,7 +1204,7 @@ const water = new THREE.Mesh(waterGeo, new THREE.MeshStandardMaterial({
   })
 );
 
-water.scale.setScalar(WORLD_SCALE); // scales the size AND the wave height
+water.scale.setScalar(WORLD_SCALE); // scales the size and the wave height
 scene.add(water);
 
 // Seafloor
@@ -1069,53 +1216,20 @@ seafloor.scale.setScalar(WORLD_SCALE);
 
 scene.add(seafloor);
 
-// Flying Nimbus (press A to start / stop)
-//   nimbus
-//     ├─ core  (LatheGeometry: SURFACE OF REVOLUTION, a lumpy profile spun around Y)
-//     ├─ puffs (big soft lumps on top + a ring of small lumps around the rim)
-//     └─ glow  (yellow point light that lights up whatever it flies past)
-//   + a long tapering streak (custom tube mesh) that follows the flight path behind it
-const nimbusMat = new THREE.MeshStandardMaterial({
-  color: 0xf5d36e, emissive: 0xffb02e, emissiveIntensity: 0.18,
-  roughness: 0.7, side: THREE.DoubleSide
-});
+// Flying Nimbus
+// Model: https://sketchfab.com/3d-models/son-goku-and-kintoun-nimbus-0e05229282e644ab978d7d9c09ab4ec2
+//
+//   nimbus (empty group, what flies, turns and rolls along path)
+//     ├─ model (loaded glTF, added once file loads)
+//     └─ glow  (yellow point light)
+//   + tapering streak that follows flight path (custom tube mesh)
+const NIMBUS_MODEL_URL = "models/goku_nimbus/scene.gltf";
+const MODEL_SCALE = 1.5;   // size of the model in nimbus group
+const MODEL_YAW = 0;       // set to Math.PI if the model ever faces backward
+const MODEL_LIFT = 0.15;   // raises model so cloud is centered on the path
 
 function makeNimbus() {
   const nimbus = new THREE.Group();
-
-  // Core
-  const profile = [];
-  const STEPS = 14;
-  for (let i = 0; i <= STEPS; i++) {
-    const t = i / STEPS;
-    const r = Math.pow(Math.sin(Math.PI * t), 0.7) * (1 + 0.08 * Math.sin(t * Math.PI * 6));
-    profile.push(new THREE.Vector2(r, -0.35 + 0.7 * t));
-  }
-  const core = new THREE.Mesh(new THREE.LatheGeometry(profile, 24), nimbusMat);
-  core.scale.set(1, 0.8, 1.35); // stretch front-to-back (forward is +z)
-  nimbus.add(core);
-
-  // Puffs
-  const addPuff = (x, y, z, r) => {
-    const puff = new THREE.Mesh(new THREE.SphereGeometry(r, 16, 12), nimbusMat);
-    puff.position.set(x, y, z);
-    puff.scale.y = 0.85; // slightly squashed = softer, cloudier
-    nimbus.add(puff);
-  };
-  addPuff(0, 0.38, 0.15, 0.62);    // big center puff
-  addPuff(0.5, 0.25, 0.35, 0.48);
-  addPuff(-0.5, 0.25, 0.35, 0.48);
-  addPuff(0.45, 0.3, -0.3, 0.5);
-  addPuff(-0.45, 0.3, -0.3, 0.5);
-  addPuff(0, 0.35, -0.5, 0.5);
-  addPuff(0, 0.15, 0.85, 0.45);    // front
-  addPuff(0, 0.08, -1.05, 0.5);    // back, where the streak comes out
-
-  // Small bumps around the rim
-  for (let i = 0; i < 10; i++) {
-    const a = i / 10 * Math.PI * 2;
-    addPuff(Math.cos(a) * 0.85, -0.02, Math.sin(a) * 1.1, 0.28);
-  }
 
   const glow = new THREE.PointLight(0xffc24d, 120, 40, 2);
   glow.position.y = 0.3;
@@ -1128,9 +1242,23 @@ function makeNimbus() {
 const nimbus = makeNimbus();
 scene.add(nimbus);
 
+new GLTFLoader().load(NIMBUS_MODEL_URL, (gltf) => {
+  const model = gltf.scene;
+  model.scale.setScalar(MODEL_SCALE);
+  model.rotation.y = MODEL_YAW;
+  model.position.y = MODEL_LIFT;
+  model.traverse((o) => {
+    if (o.isMesh) {
+      o.castShadow = true;
+      o.receiveShadow = true;
+    }
+  });
+  nimbus.add(model); // rides along path
+}, undefined, (err) => console.error("Could not load the nimbus model:", err));
+
 // Flight path (a figure eight)
 const flightPath = new THREE.CatmullRomCurve3([
-  new THREE.Vector3(2, 4, 11),      // parked in front of the door
+  new THREE.Vector3(2, 4, 11),      // in front of the door
   new THREE.Vector3(18, 6, 13),
   new THREE.Vector3(26, 10, 0),
   new THREE.Vector3(14, 13, -13),
@@ -1139,12 +1267,13 @@ const flightPath = new THREE.CatmullRomCurve3([
   new THREE.Vector3(-26, 10, 4),
   new THREE.Vector3(-22, 9, -10),
   new THREE.Vector3(-9, 12, -15),
-  new THREE.Vector3(-1, 15, 3)      // over the house again (clears the taller roof), then dive
+  new THREE.Vector3(-1, 15, 3)      // over the house again, then dive
 ], true, "centripetal");
 
 const LOOP_SECONDS = 22;
 let nimbusFlying = false;
-let flightU = 0.30; // 0..1 = how far around the loop
+const NIMBUS_START_U = 0.40; // where the nimbus waits at the start
+let flightU = NIMBUS_START_U; // 0 - 1 = how far around the loop
 let tailGrow = 0;
 
 const ahead = new THREE.Vector3();
@@ -1154,7 +1283,7 @@ function placeNimbus(u) {
   nimbus.position.copy(p);
   nimbus.lookAt(ahead.copy(p).add(forward)); // +z faces the direction of travel
 
-  // Bank (roll) into turns
+  // Roll into turns
   const nextForward = flightPath.getTangentAt((u + 0.01) % 1);
   const turn = new THREE.Vector3().crossVectors(forward, nextForward).y;
   nimbus.rotateZ(THREE.MathUtils.clamp(-turn * 12, -0.5, 0.5));
@@ -1166,8 +1295,8 @@ placeNimbus(flightU);
 const TAIL_SAMPLES = 70;    // rings along the streak
 const TAIL_SIDES = 10;      // vertices around each ring
 const TAIL_STEP = 0.45;     // world units between rings
-const TAIL_START = 1.3;     // starts inside the back of the cloud
-const TAIL_RADIUS = 0.6;    // thickness where it leaves the cloud
+const TAIL_START = 1.75;    // distance behind the nimbus where the path part begins
+const TAIL_RADIUS_START = 0.45; // matches the thickness of model's cloud tail
 const pathLength = flightPath.getLength();
 
 const tailGeo = new THREE.BufferGeometry();
@@ -1186,15 +1315,28 @@ for (let i = 0; i < TAIL_SAMPLES - 1; i++) {
 }
 tailGeo.setIndex(tailIndex);
 
-const tail = new THREE.Mesh(tailGeo, nimbusMat);
-tail.frustumCulled = false; // its shape changes every frame
+// Yellow matching model's cloud texture
+const tailMat = new THREE.MeshBasicMaterial({ color: 0xe2da4f, side: THREE.DoubleSide });
+const tail = new THREE.Mesh(tailGeo, tailMat);
+tail.frustumCulled = false; // shape changes every frame
 scene.add(tail);
 
 const UP = new THREE.Vector3(0, 1, 0);
 const tailSide = new THREE.Vector3();
 const tailUp = new THREE.Vector3();
 
+// Streak starts inside model's cloud tail then eases onto the flight path
+// keeping it attached
+const TAIL_ANCHOR = new THREE.Vector3(-0.1, 0, -1.25);
+const TAIL_BLEND = 10; // rings used to ease from the model onto the path
+const anchorWorld = new THREE.Vector3();
+
 function updateTail() {
+  // Where the tail is
+  nimbus.updateMatrixWorld();
+  anchorWorld.copy(TAIL_ANCHOR);
+  nimbus.localToWorld(anchorWorld);
+
   for (let i = 0; i < TAIL_SAMPLES; i++) {
     // Walk backward along path from nimbus
     const back = (TAIL_START + i * TAIL_STEP * tailGrow) / pathLength;
@@ -1202,13 +1344,17 @@ function updateTail() {
     const center = flightPath.getPointAt(u);
     const forward = flightPath.getTangentAt(u);
 
+    // Ease from inside model onto the path
+    const w = Math.min(1, i / TAIL_BLEND);
+    center.lerpVectors(anchorWorld, center, w * w * (3 - 2 * w));
+
     // Two directions perpendicular to the path to build ring
     tailSide.crossVectors(forward, UP).normalize();
     tailUp.crossVectors(tailSide, forward).normalize();
 
     // Taper from thick to thin
     const f = 1 - i / (TAIL_SAMPLES - 1);
-    const r = TAIL_RADIUS * Math.pow(f, 0.9) + 0.03;
+    const r = TAIL_RADIUS_START * Math.pow(f, 0.9) + 0.03;
 
     for (let j = 0; j < TAIL_SIDES; j++) {
       const a = j / TAIL_SIDES * Math.PI * 2;
@@ -1221,8 +1367,8 @@ function updateTail() {
   tailGeo.attributes.position.needsUpdate = true;
   tailGeo.computeVertexNormals();
 }
-updateTail(); // the streak is visible even while parked
-tail.visible = false; 
+updateTail(); // build the streak (hidden until the nimbus flies)
+tail.visible = false;
 
 
 
@@ -1429,9 +1575,399 @@ function updateDragonBalls(t) {
   });
 }
 
+// Krillin
+// Model: https://sketchfab.com/3d-models/krillin-walking-cycle-779a6affdc1745fbba329bfe1b029faa
+//
+//   krillin (moves along the path, turns)
+//     └─ krillinBody (forward lean + running)
+//         └─ model (loaded glTF, plays built-in walk cycle)
+const KRILLIN_MODEL_URL = "models/krillin/scene.gltf";
+const KRILLIN_HEIGHT = 2.2;
+const KRILLIN_EDGE = 0.74;      // 0 - 1 of the way out to the shoreline
+// Running = fast legs + real ground speed + forward lean + a bounce on every step
+const KRILLIN_ANIM_SPEED = 4.0; // leg speed (walk cycle playback rate)
+const KRILLIN_SPEED = 6.0;      // ground speed
+const KRILLIN_LEAN = 0.22;      // forward lean while running
+const KRILLIN_BOUNCE = 0.18;    // stride bounce
+const KRILLIN_TURN_RATE = 8;    // how quickly he turns
 
+// Path 
+// loop that follows island's coastline
+const krillinPath = new THREE.CatmullRomCurve3(
+  Array.from({ length: 60 }, (_, i) => {
+    const t = i / 60 * Math.PI * 2;
+    const f = shoreFactor(t) * KRILLIN_EDGE * WORLD_SCALE;
+    return new THREE.Vector3(Math.cos(t) * ISLAND_RX * f, 0, Math.sin(t) * ISLAND_RZ * f);
+  }),
+  true
+);
+const krillinPathLength = krillinPath.getLength();
 
+// Start on path at the spot close to dragon balls
+function closestOnKrillinPath(x, z) {
+  let bestU = 0;
+  let bestDist = Infinity;
+  for (let i = 0; i < 500; i++) {
+    const p = krillinPath.getPointAt(i / 500);
+    const d = Math.hypot(p.x - x, p.z - z);
+    if (d < bestDist) { bestDist = d; bestU = i / 500; }
+  }
+  return bestU;
+}
+const KRILLIN_START_U = closestOnKrillinPath(dragonX, dragonZ);
 
+const krillin = new THREE.Group();
+const krillinBody = new THREE.Group();
+krillin.add(krillinBody);
+scene.add(krillin);
+
+let krillinMixer = null;
+let krillinRun = null;  // the walk cycle action
+let krillinU = KRILLIN_START_U; // 0 - 1 = how far around the island
+let krillinYaw = 0;     // which way he's facing
+
+new GLTFLoader().load(KRILLIN_MODEL_URL, (gltf) => {
+  const model = gltf.scene;
+
+  // Model is exported very small, measure and scale it to KRILLIN_HEIGHT
+  model.updateMatrixWorld(true);
+  let box = new THREE.Box3().setFromObject(model);
+  const rawHeight = box.max.y - box.min.y;
+  model.scale.setScalar(rawHeight > 0 ? KRILLIN_HEIGHT / rawHeight : 50);
+
+  // Remeasure, place feet at group's origin and center
+  model.updateMatrixWorld(true);
+  box = new THREE.Box3().setFromObject(model);
+  const center = box.getCenter(new THREE.Vector3());
+  model.position.set(-center.x, -box.min.y, -center.z);
+
+  model.traverse((o) => {
+    if (o.isMesh) {
+      o.castShadow = true;
+      o.receiveShadow = true;
+      o.frustumCulled = false; // animated meshes can be culled by mistake
+    }
+  });
+  krillinBody.add(model);
+
+  krillinMixer = new THREE.AnimationMixer(model);
+  krillinRun = krillinMixer.clipAction(gltf.animations[0]);
+  krillinRun.timeScale = KRILLIN_ANIM_SPEED;
+  krillinRun.play();
+  krillinMixer.update(0); // show first frame
+}, undefined, (err) => console.error("Could not load the Krillin model:", err));
+
+// Yaw that makes group's +z (front) point along (dx, dz)
+const yawToward = (dx, dz) => Math.atan2(dx, dz);
+
+// Stand on island surface
+function placeKrillin() {
+  const p = krillinPath.getPointAt(krillinU);
+  krillin.position.set(p.x, groundHeightAt(p.x, p.z), p.z);
+}
+
+// Starting state
+// standing next to dragon balls, facing them
+function resetKrillin() {
+  krillinU = KRILLIN_START_U;
+  placeKrillin();
+  krillinYaw = yawToward(dragonX - krillin.position.x, dragonZ - krillin.position.z);
+  krillin.rotation.y = krillinYaw;
+  krillinBody.rotation.x = 0;
+  krillinBody.position.y = 0;
+  if (krillinRun) {
+    krillinRun.reset(); // back to the first frame of the cycle
+    krillinRun.play();
+    krillinMixer.update(0);
+  }
+}
+resetKrillin();
+
+// Run along the path
+// speedMult > 1 makes him run faster (legs and ground speed together)
+function updateKrillin(delta, speedMult = 1) {
+  krillinU = (krillinU + delta * speedMult * KRILLIN_SPEED / krillinPathLength) % 1;
+  placeKrillin();
+
+  // Turn toward the direction of travel (the shortest way around)
+  const forward = krillinPath.getTangentAt(krillinU);
+  const targetYaw = yawToward(forward.x, forward.z);
+  const diff = Math.atan2(Math.sin(targetYaw - krillinYaw), Math.cos(targetYaw - krillinYaw));
+  krillinYaw += diff * Math.min(1, delta * KRILLIN_TURN_RATE);
+  krillin.rotation.y = krillinYaw;
+
+  // Ease into running lean
+  krillinBody.rotation.x += (KRILLIN_LEAN - krillinBody.rotation.x) * Math.min(1, delta * 4);
+
+  if (krillinMixer) {
+    krillinMixer.update(delta * speedMult);
+    // Bounce twice per cycle, synced to legs
+    const phase = krillinRun.time / krillinRun.getClip().duration;
+    const leanAmount = krillinBody.rotation.x / KRILLIN_LEAN; // bounce grows in with the lean
+    krillinBody.position.y = Math.abs(Math.sin(phase * Math.PI * 2)) * KRILLIN_BOUNCE * leanAmount;
+  }
+}
+
+// Shenron summoning (S)
+// Model: https://sketchfab.com/3d-models/shenron-aafc1832d3784caca3d3a319df2d634d
+//
+// After S is pressed
+//   0 s      sun goes down (NIGHT_FADE_TIME)
+//   then     dragon balls start flashing, dragonball.mp3 plays
+//   then     shenron.mp3 plays, Krillin + Goku flee to far side of island
+//   +10 s    yellow flash, shenron rises out of the dragon balls
+
+const SHENRON_MODEL_URL = "models/shenron/scene.gltf";
+const SHENRON_SCALE = 2.2;
+// Turn him so front points towards house
+const SHENRON_YAW = Math.atan2(HOUSE_X - dragonX, HOUSE_Z - dragonZ);
+const SHENRON_APPEAR_AT = 10;   // seconds into shenron.mp3
+const SHENRON_GROW_TIME = 2.5;  // how long he takes to rise out of the balls
+const NIGHT_FADE_TIME = 2.0;    // how long the sunset takes
+const KRILLIN_FLEE_SPEED = 2.5; // how much faster than his normal run he flees
+const GOKU_FLEE_SPEED = 2;      // how much faster than his normal loop Goku zooms away
+
+const dragonballSound = new Audio("audio/dragonball.mp3");
+const shenronSound = new Audio("audio/shenron.mp3");
+dragonballSound.volume = 0.9;
+shenronSound.volume = 0.9;
+for (const snd of [dragonballSound, shenronSound]) {
+  snd.addEventListener("error", () => console.error("Sound failed to load from:", snd.src));
+}
+function playSound(snd) {
+  snd.currentTime = 0;
+  snd.play().catch((err) => console.warn("Could not play", snd.src, err));
+}
+
+// Day vs. night lighting (0 = day, 1 = night)
+const DAY = {
+  sky: new THREE.Color(0x8fd3ff), hemi: 0.9, sun: 2.0, rim: 0.45,
+  hemiSky: new THREE.Color(0xcfe9ff), hemiGround: new THREE.Color(0xe0cfa8)
+};
+const NIGHT = {
+  sky: new THREE.Color(0x0a1230), hemi: 0.25, sun: 0.04, rim: 0.35,
+  hemiSky: new THREE.Color(0x3a4a8a), hemiGround: new THREE.Color(0x1a1a2a)
+};
+let nightAmount = 0;
+function applyNight(k) {
+  scene.background.lerpColors(DAY.sky, NIGHT.sky, k);
+  scene.fog.color.copy(scene.background);
+  hemiLight.intensity = THREE.MathUtils.lerp(DAY.hemi, NIGHT.hemi, k);
+  hemiLight.color.lerpColors(DAY.hemiSky, NIGHT.hemiSky, k);
+  hemiLight.groundColor.lerpColors(DAY.hemiGround, NIGHT.hemiGround, k);
+  sun.intensity = THREE.MathUtils.lerp(DAY.sun, NIGHT.sun, k);
+  rimLight.intensity = THREE.MathUtils.lerp(DAY.rim, NIGHT.rim, k);
+}
+
+// Dragon Ball flashing
+// each ball's glow aura sprite pulse, plus orange
+// light at cluster that lights up the surrounding sand
+const ballLight = new THREE.PointLight(0xffa020, 0, 30, 2);
+dragonBallGroup.add(ballLight);
+let ballsFlashing = false;
+function updateBallFlash(t) {
+  dragonBalls.forEach((ball, i) => {
+    const pulse = ballsFlashing ? Math.pow((Math.sin(t * 7 + i * 0.9) + 1) / 2, 2) : 0;
+    ball.material.emissiveIntensity = 0.15 + pulse * 2.0;
+    const aura = ball.children[0];
+    aura.material.opacity = 0.65 + pulse * 0.35;
+    aura.scale.setScalar(1.5 + pulse * 1.5);
+  });
+  ballLight.intensity = ballsFlashing ? 40 + 80 * Math.pow((Math.sin(t * 7) + 1) / 2, 2) : 0;
+}
+
+// Full screen flash (overlay on top of canvas)
+const flashEl = document.createElement("div");
+Object.assign(flashEl.style, {
+  position: "fixed", inset: "0", pointerEvents: "none", zIndex: "10", opacity: "0",
+  background: "radial-gradient(circle, #fffbd0 0%, #ffe14a 45%, #ffb300 100%)"
+});
+document.body.appendChild(flashEl);
+let flashLevel = 0; // 1 = fully yellow, fades back to 0
+
+// Shenron (anchored at dragon balls so he rises out of them)
+//   shenron
+//     └─ shenronModel (model scale + hover)
+//         └─ merged meshes (one per material)
+const shenron = new THREE.Group();
+shenron.position.set(dragonX, dragonBaseY, dragonZ);
+shenron.rotation.y = SHENRON_YAW;
+shenron.visible = false;
+scene.add(shenron);
+const shenronModel = new THREE.Group();
+shenronModel.scale.setScalar(SHENRON_SCALE);
+shenron.add(shenronModel);
+let shenronReady = false;
+
+new GLTFLoader().load(SHENRON_MODEL_URL, (gltf) => {
+  const root = gltf.scene;
+  root.updateMatrixWorld(true);
+
+  // Bake each mesh's placement into its geometry and merge common material 
+  // into one mesh (22 draw calls instead of 1,150)
+  const groups = new Map();
+  root.traverse((o) => {
+    if (!o.isMesh) return;
+    let geo = o.geometry.clone();
+    for (const name of Object.keys(geo.attributes)) {
+      if (!["position", "normal", "uv"].includes(name)) geo.deleteAttribute(name);
+    }
+    if (!geo.index) {
+      geo.setIndex([...Array(geo.attributes.position.count).keys()]);
+    }
+    geo.applyMatrix4(o.matrixWorld);
+    // Mirrored placement flips the triangles inside out once it's baked in > undo that
+    if (o.matrixWorld.determinant() < 0) {
+      const idx = geo.index.array;
+      for (let i = 0; i < idx.length; i += 3) {
+        const tmp = idx[i + 1]; idx[i + 1] = idx[i + 2]; idx[i + 2] = tmp;
+      }
+    }
+    const key = o.material.uuid + "|" + Object.keys(geo.attributes).sort().join(",");
+    if (!groups.has(key)) groups.set(key, { material: o.material, geos: [] });
+    groups.get(key).geos.push(geo);
+  });
+
+  for (const { material, geos } of groups.values()) {
+    const merged = mergeGeometries(geos, false);
+    if (!merged) continue;
+    // Faint glow in each part's own color, so model reads clearly against night sky
+    if (material.emissive && !material.map) {
+      material.emissive.copy(material.color);
+      material.emissiveIntensity = 0.3;
+    }
+    const mesh = new THREE.Mesh(merged, material);
+    shenronModel.add(mesh); // no shadows
+  }
+  shenronReady = true;
+}, undefined, (err) => console.error("Could not load the Shenron model:", err));
+
+// Krillin runs away
+const KRILLIN_FLEE_TARGET_U = (KRILLIN_START_U + 0.5) % 1;
+let krillinFleeing = false;
+let krillinFleeDone = false;
+function updateKrillinFlee(delta) {
+  const remaining = ((KRILLIN_FLEE_TARGET_U - krillinU) % 1 + 1) % 1;
+  const step = delta * KRILLIN_FLEE_SPEED * KRILLIN_SPEED / krillinPathLength;
+  if (remaining > step) {
+    updateKrillin(delta, KRILLIN_FLEE_SPEED);
+    return;
+  }
+  // Arrived, stand still, facing the dragon balls
+  krillinU = KRILLIN_FLEE_TARGET_U;
+  placeKrillin();
+  krillinYaw = yawToward(dragonX - krillin.position.x, dragonZ - krillin.position.z);
+  krillin.rotation.y = krillinYaw;
+  krillinBody.rotation.x = 0;
+  krillinBody.position.y = 0;
+  if (krillinRun) {
+    krillinRun.reset();
+    krillinMixer.update(0);
+  }
+  krillinFleeing = false;
+  krillinFleeDone = true;
+}
+
+// Goku flies away
+const GOKU_SAFE_U = (() => {
+  let bestU = 0;
+  let minX = Infinity;
+  for (let i = 0; i < 500; i++) {
+    const p = flightPath.getPointAt(i / 500);
+    if (p.x < minX) { minX = p.x; bestU = i / 500; }
+  }
+  return bestU;
+})();
+let gokuFleeing = false;
+function updateGokuFlee(delta) {
+  const remaining = ((GOKU_SAFE_U - flightU) % 1 + 1) % 1;
+  const step = delta * GOKU_FLEE_SPEED / LOOP_SECONDS;
+  if (remaining > step) {
+    flightU = (flightU + step) % 1;
+    placeNimbus(flightU);
+    tail.visible = true;
+    tailGrow = Math.min(1, tailGrow + delta * 0.5);
+    updateTail();
+    return;
+  }
+  // Arrived, stay there
+  flightU = GOKU_SAFE_U;
+  placeNimbus(flightU);
+  tail.visible = false;
+  tailGrow = 0;
+  gokuFleeing = false;
+}
+
+// The sequence
+let summon = null;          // null = not summoned; otherwise { time, stage, ... }
+let musicWasPlaying = false;
+function startSummon() {
+  if (summon) return;       // already happening (B resets it)
+  summon = { time: 0, stage: "sunset" };
+  musicWasPlaying = !music.paused;
+  music.pause();            // let the summoning sounds take over
+}
+
+function updateSummon(delta, t) {
+  if (!summon) return;
+  summon.time += delta;
+
+  // Sun goes down
+  nightAmount = Math.min(1, summon.time / NIGHT_FADE_TIME);
+  applyNight(nightAmount);
+
+  if (summon.stage === "sunset" && summon.time >= NIGHT_FADE_TIME) {
+    summon.stage = "balls";
+    summon.stageStart = summon.time;
+    ballsFlashing = true;
+    playSound(dragonballSound);
+  }
+
+  const ballsSoundLength = Number.isFinite(dragonballSound.duration) ? dragonballSound.duration : 3.84;
+  if (summon.stage === "balls" && summon.time - summon.stageStart >= ballsSoundLength) {
+    summon.stage = "shenronSound";
+    summon.stageStart = summon.time;
+    playSound(shenronSound);
+    krillinFleeing = true;
+    nimbusFlying = false;   // stop his normal loop...
+    gokuFleeing = true;     // ...and get out of Shenron's way
+  }
+
+  if (summon.stage === "shenronSound" && summon.time - summon.stageStart >= SHENRON_APPEAR_AT) {
+    summon.stage = "emerge";
+    summon.stageStart = summon.time;
+    flashLevel = 1.2;       // a little over 1 so it holds full yellow briefly
+  }
+
+  if (summon.stage === "emerge") {
+    // Rise out of dragon balls (grow from nothing w/ an ease out)
+    const k = Math.min(1, (summon.time - summon.stageStart) / SHENRON_GROW_TIME);
+    const grow = 1 - Math.pow(1 - k, 3);
+    shenron.scale.setScalar(Math.max(0.01, grow));
+    shenron.visible = shenronReady;
+    shenronModel.position.y = Math.sin(t * 0.7) * 0.3; // gentle hover
+  }
+}
+
+function resetSummon() {
+  summon = null;
+  nightAmount = 0;
+  applyNight(0);
+  ballsFlashing = false;
+  for (const snd of [dragonballSound, shenronSound]) {
+    snd.pause();
+    snd.currentTime = 0;
+  }
+  shenron.visible = false;
+  shenron.scale.setScalar(1);
+  flashLevel = 0;
+  flashEl.style.opacity = "0";
+  krillinFleeing = false;
+  krillinFleeDone = false;
+  gokuFleeing = false;
+  if (musicWasPlaying) music.play().catch(() => {});
+  musicWasPlaying = false;
+}
 
 // Shadows
 scene.traverse((obj) => {
@@ -1477,17 +2013,85 @@ function onResize() {
 
 window.addEventListener("resize", onResize);
 
+// Background music
+// Plays as soon as the page loads (if autoplay allowed) or starts
+// on first click / key press
+const MUSIC_URL = "audio/KameHouse_BGST.mp3";
+const MUSIC_VOLUME = 0.2; // 0 = silent, 1 = full volume
+const music = new Audio(MUSIC_URL);
+music.loop = true;
+music.volume = MUSIC_VOLUME;
+
+// If the file can't be found or read (debug)
+music.addEventListener("error", () => {
+  console.error("Background music failed to load from:", music.src,
+    "- check the folder and file name (they're case-sensitive).");
+});
+
+function startMusic() {
+  if (summon) return; // don't restart the music during shenron sequence
+  music.play()
+    .then(() => {
+      // Started: stop listening for the first interaction
+      window.removeEventListener("pointerdown", startMusic);
+      window.removeEventListener("keydown", startMusic);
+    })
+    .catch((err) => {
+      if (err.name === "NotAllowedError") {
+        console.info("Autoplay blocked by the browser: music will start on the first click or key press.");
+      } else {
+        console.warn("Background music could not start (will retry on next click/key):", err);
+      }
+    });
+}
+window.addEventListener("pointerdown", startMusic);
+window.addEventListener("keydown", startMusic);
+
+// Try to start right away
+startMusic();
+
+// B (reset to scene start)
+function resetScene() {
+  // Nimbus back to its starting spot
+  nimbusFlying = false;
+  flightU = NIMBUS_START_U;
+  placeNimbus(flightU);
+  tailGrow = 0;
+  tail.visible = false;
+
+  // Daylight back, shenron gone, sounds stopped
+  resetSummon();
+
+  // Krillin back by the Dragon Balls
+  resetKrillin();
+
+  // Roof closed
+  houseOpen = false;
+  roofHeight = 0;
+  kameRoof.position.y = 0;
+  kameFront.visible = true;
+
+  // Camera back to the opening view
+  controls.reset();
+}
+
 // Keys
-//   A = start / stop the Flying Nimbus
+//   A = start / stop the Flying Nimbus and Krillin's run
+//   B = reset the scene to opening state
 //   O = open / close the roof to see the interior
+//   M = mute / unmute the background music
+//   S = summon shenron
 window.addEventListener("keydown", (event) => {
   if (event.repeat) return;
-  if (event.code === "KeyA") {
+  if (event.code === "KeyB") resetScene();
+  if (event.code === "KeyA" && !summon) { // A is paused during shenron sequence (B resets)
     nimbusFlying = !nimbusFlying;
     tail.visible = nimbusFlying; // streak only while moving
     if (!nimbusFlying) tailGrow = 0;
 }
   if (event.code === "KeyO") houseOpen = !houseOpen;
+  if (event.code === "KeyM") music.muted = !music.muted;
+  if (event.code === "KeyS") startSummon();
 });
 
 const clock = new THREE.Clock();
@@ -1510,10 +2114,22 @@ renderer.setAnimationLoop(() => {
     placeNimbus(flightU);
     tailGrow = Math.min(1, tailGrow + delta * 0.5);
     updateTail();
+
+    // Krillin runs laps around the island at the same time (unless shenron)
+    if (!krillinFleeing && !krillinFleeDone) updateKrillin(delta);
   }
 
-    // Animate the seven decorative Dragon Balls
+  // Shenron summoning sequence, Krillin fleeing, flashing balls, yellow flash
+  updateSummon(delta, t);
+  if (krillinFleeing) updateKrillinFlee(delta);
+  if (gokuFleeing) updateGokuFlee(delta);
+  flashLevel = Math.max(0, flashLevel - delta * 0.8);
+  flashEl.style.opacity = Math.min(1, flashLevel).toFixed(3);
+
+  // Animate the seven decorative Dragon Balls
   updateDragonBalls(t);
+  updateBallFlash(t);
+
   
   updateWater(t);
   controls.update();
